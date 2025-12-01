@@ -1,0 +1,254 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Search & Book - Smart Parking</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+
+  <!-- Razorpay Checkout (for real payments) -->
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Find Parking</h1>
+    <nav>
+      <a href="./dashboard.html">Dashboard</a> ·
+      <a href="../index.html" onclick="localStorage.removeItem('token')">Logout</a>
+    </nav>
+  </header>
+
+  <main class="grid two">
+    <!-- LEFT SIDE: SIMPLE SEARCH (NO MAPS) -->
+    <section class="card">
+      <h2>Search Lots</h2>
+      <input id="city" placeholder="City (e.g. Jalandhar)">
+      <button id="searchBtn">Search</button>
+
+      <table id="lots">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Name</th>
+            <th>City</th>
+            <th>Spaces</th>
+            <th>Rate/hr</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <!-- RIGHT SIDE: BOOK + PAY -->
+    <section class="card">
+      <h2>Book Space</h2>
+      <form id="bookForm">
+        <input id="lotId" placeholder="Lot ID" required>
+        <input id="spaceId" placeholder="Space ID" required>
+        <label>Start <input type="datetime-local" id="start" required></label>
+        <label>End <input type="datetime-local" id="end" required></label>
+        <button type="submit">Book</button>
+      </form>
+
+      <div id="bookResult" style="margin-top:10px;"></div>
+      <div id="payBox" style="margin-top:12px;"></div>
+      <div id="receiptBox" style="margin-top:8px;"></div>
+    </section>
+  </main>
+
+  <!-- Socket client (optional realtime updates) -->
+  <script src="../assets/socket-client.js"></script>
+
+  <script>
+    const API = 'http://localhost:3000';
+    const token = localStorage.getItem('token');
+    if (!token) location.href = '../index.html';
+
+    // ---- SEARCH LOTS (BY CITY ONLY) ----
+    document.getElementById('searchBtn').onclick = async () => {
+      const city = document.getElementById('city').value.trim();
+      const url = API + '/api/lots' + (city ? ('?city=' + encodeURIComponent(city)) : '');
+
+      try {
+        const res = await fetch(url);
+        const data = await res.json();
+
+        const tbody = document.querySelector('#lots tbody');
+        tbody.innerHTML = '';
+        data.forEach(l => {
+          const tr = document.createElement('tr');
+          tr.innerHTML =
+            '<td>' + l.lot_id + '</td>' +
+            '<td>' + l.lot_name + '</td>' +
+            '<td>' + (l.city || '') + '</td>' +
+            '<td>' + l.total_spaces + '</td>' +
+            '<td>' + l.hourly_rate + '</td>';
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        console.error('Error loading lots:', err);
+        alert('Could not load lots. See console for details.');
+      }
+    };
+
+    // Optional: listen to realtime updates from socket-client.js
+    window.addEventListener('space_update', (e) => {
+      console.log('[space_update]', e.detail);
+    });
+
+    // ---- BOOK + PAY FLOW ----
+    document.getElementById('bookForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const body = {
+        lot_id: Number(lotId.value),
+        space_id: Number(spaceId.value),
+        start_time: start.value,
+        end_time: end.value
+      };
+
+      try {
+        // 1) Create reservation
+        const res = await fetch(API + '/api/reservations', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + token
+          },
+          body: JSON.stringify(body)
+        });
+
+        const data = await res.json();
+
+        if (!data.reservation_id) {
+          console.error('Reservation error:', data);
+          bookResult.textContent = data.error || 'Failed to create reservation';
+          payBox.innerHTML = '';
+          receiptBox.innerHTML = '';
+          return;
+        }
+
+        // Show reservation details + QR
+        bookResult.innerHTML =
+          '<p>Reservation #' + data.reservation_id +
+          ' created. Amount: ₹' + data.amount + '</p>' +
+          (data.qr ? ('<img class="qr" src="' + data.qr + '"/>') : '');
+
+        // Show Pay button
+        payBox.innerHTML = '<button id="payBtn">Pay Now</button>';
+        receiptBox.innerHTML = '';
+
+        // 2) When Pay clicked → create Razorpay order + open checkout
+        document.getElementById('payBtn').onclick = async () => {
+          console.log('Creating order for reservation', data.reservation_id);
+
+          try {
+            const r = await fetch(API + '/api/payments/create-order', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + token
+              },
+              body: JSON.stringify({ reservation_id: data.reservation_id })
+            });
+
+            console.log('create-order status:', r.status);
+
+            // Read raw text first so we can debug if it's not JSON
+            const raw = await r.text();
+            console.log('create-order raw response:', raw);
+
+            let order;
+            try {
+              order = JSON.parse(raw);
+            } catch (e) {
+              console.error('create-order response is not valid JSON:', e);
+              alert('Payment error: server did not return JSON. Check backend console.');
+              return;
+            }
+
+            console.log('Parsed order object:', order);
+
+            // If backend is in "mock" mode (no Razorpay keys)
+            if (order.mock) {
+              console.log('Using mock payment flow');
+              const mark = await fetch(API + '/api/payments/mark-paid', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': 'Bearer ' + token
+                },
+                body: JSON.stringify({
+                  reservation_id: data.reservation_id,
+                  order_id: order.id
+                })
+              });
+              console.log('mark-paid status:', mark.status);
+
+              receiptBox.innerHTML =
+                '<a target="_blank" href="' + API +
+                '/api/payments/receipt/' + data.reservation_id +
+                '">Download Receipt PDF</a>';
+              payBox.innerHTML = '<p>Payment recorded (mock).</p>';
+              return;
+            }
+
+            // 3) Real Razorpay checkout
+            const opts = {
+              // 🔴 Put YOUR Razorpay TEST key here (example: 'rzp_test_ABC123xyz')
+              key: 'rzp_test_RlxGcUPwGSl0MA',
+              amount: order.amount,
+              currency: order.currency || 'INR',
+              name: 'Smart Parking',
+              description: 'Reservation #' + data.reservation_id,
+              order_id: order.id,
+              handler: async function (resp) {
+                console.log('Razorpay success:', resp);
+                const mark = await fetch(API + '/api/payments/mark-paid', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + token
+                  },
+                  body: JSON.stringify({
+                    reservation_id: data.reservation_id,
+                    order_id: order.id,
+                    payment_id: resp.razorpay_payment_id,
+                    signature: resp.razorpay_signature
+                  })
+                });
+                console.log('mark-paid status:', mark.status);
+
+                receiptBox.innerHTML =
+                  '<a target="_blank" href="' + API +
+                  '/api/payments/receipt/' + data.reservation_id +
+                  '">Download Receipt PDF</a>';
+                payBox.innerHTML = '<p>Payment successful.</p>';
+              },
+              prefill: {},
+              theme: {}
+            };
+
+            if (window.Razorpay) {
+              const rz = new Razorpay(opts);
+              rz.on('payment.failed', function (resp) {
+                console.error('Payment failed:', resp.error);
+                alert('Payment failed: ' + (resp.error && resp.error.description));
+              });
+              rz.open();
+            } else {
+              alert('Razorpay script not loaded.');
+            }
+          } catch (err) {
+            console.error('Error in Pay Now flow:', err);
+            alert('Payment error. See console for details.');
+          }
+        };
+      } catch (err) {
+        console.error('Error creating reservation:', err);
+        alert('Could not create reservation. See console for details.');
+      }
+    });
+  </script>
+</body>
+</html>
